@@ -2022,6 +2022,242 @@ async function handleCategories(req, res) {
 app.get(['/api/v1/content/random', '/api/content/random', '/content/random'], handleRandomContent);
 app.get(['/api/v1/content/categories', '/api/content/categories', '/content/categories'], handleCategories);
 
+// 4b. AI Speech Evaluation Route (keeps AI provider keys safely server-side)
+async function handleEvaluateSpeech(req, res) {
+  try {
+    const { transcript, durationSeconds, topicTitle, topicCategory, wordConfidenceMap } = req.body || {};
+    const cleanTranscript = (typeof transcript === 'string' ? transcript : '').trim();
+    const words = cleanTranscript.length > 0 ? cleanTranscript.split(/\s+/).filter(Boolean) : [];
+    const wordCount = words.length;
+
+    if (wordCount < 10) {
+      return res.status(200).json({
+        success: false,
+        status: 'TOO_SHORT',
+        wordCount,
+        message: 'Not enough speech detected. Please speak for at least 10 words to generate an accurate speech evaluation.',
+      });
+    }
+
+    const actualDuration = Math.max(3, Number(durationSeconds) || 3);
+    const calculatedWpm = Math.round(wordCount / (actualDuration / 60));
+
+    let confidenceNotice = '';
+    if (wordConfidenceMap && typeof wordConfidenceMap === 'object' && Object.keys(wordConfidenceMap).length > 0) {
+      const lowConfidenceWords = Object.entries(wordConfidenceMap)
+        .filter(([, conf]) => Number(conf) < 0.85)
+        .map(([w, c]) => `"${w}" (recognition confidence: ${Math.round(Number(c) * 100)}%)`);
+      if (lowConfidenceWords.length > 0) {
+        confidenceNotice = `Speech Recognition flags lower acoustic confidence on: ${lowConfidenceWords.join(', ')}. Pay special attention to these in the pronunciation analysis.`;
+      }
+    }
+
+    const promptText = `You are an expert speech evaluator and public speaking coach for SpeakWise AI.
+Analyze the user's spoken transcript against the given speech topic.
+
+Topic: "${topicTitle || 'General Speaking Practice'}" (Category: ${topicCategory || 'General'})
+Speaking Duration: ${actualDuration} seconds
+Total Words Spoken: ${wordCount}
+Pacing: ${calculatedWpm} WPM
+User Spoken Transcript: "${cleanTranscript}"
+${confidenceNotice}
+
+Evaluation Guidelines:
+1. Evaluate strictly based on the words the user actually spoke. Do not assume content that was not spoken.
+2. Grammar: Check sentence completeness, subject-verb agreement, and phrasing (0-100).
+3. Fluency: Check pacing cadence, natural phrasing, flow, and disfluency control (0-100).
+4. Vocabulary: Check lexical variety, word sophistication, and relevance to the topic (0-100).
+5. Confidence: Check assertiveness, conviction, and absence of excessive hesitation (0-100).
+6. Overall Score: Weighted average of the metrics (0-100).
+7. Rating: "Excellent" (85-100), "Good" (75-84), "Average" (60-74), or "Needs Work" (<60).
+8. Rephrased Suggestions: Extract 1-2 actual sentences or phrases from what the user said, and show an improved executive version with reasoning.
+9. Pronunciation & Phonetics: Identify 1-3 words from the transcript that may present phonetic or enunciation challenges based on what was said. Provide standard IPA phonetic representations, syllable breakdown with primary stress in caps, phonetic tips, and targeted phonetic exercises based on the sounds in their speech.
+
+Respond strictly with valid JSON only (no markdown code blocks, no backticks):
+{
+  "overallScore": number,
+  "rating": "Excellent" | "Good" | "Average" | "Needs Work",
+  "grammarScore": number,
+  "fluencyScore": number,
+  "vocabularyScore": number,
+  "confidenceScore": number,
+  "summary": "1-2 sentence executive assessment directly referring to what was said",
+  "strengths": ["1-2 specific strengths observed in their speech"],
+  "areasForImprovement": ["1-2 actionable improvement points based on actual errors or brevity"],
+  "drillTitle": "Name of custom practice drill",
+  "drillInstructions": "Step-by-step instruction for this drill",
+  "rephrasedSuggestions": [
+    {
+      "originalText": "exact phrase from user transcript",
+      "improvedText": "executive rephrased version",
+      "reasoning": "why this improves rhetorical impact"
+    }
+  ],
+  "pronunciationAnalysis": {
+    "overallPronunciationScore": number,
+    "phonemicAccuracyScore": number,
+    "intonationScore": number,
+    "rhythmScore": number,
+    "mispronouncedWords": [
+      {
+        "word": "word from the transcript",
+        "ipaExpected": "/.../",
+        "ipaDetected": "/.../",
+        "syllableBreakdown": "syl-LA-ble",
+        "stressPattern": "Primary stress on X syllable",
+        "issueType": "Vowel clarity / Syllable stress / Consonant articulation",
+        "phoneticTip": "Specific mouth and tongue placement guidance",
+        "practiceExercise": "Short sentence to practice"
+      }
+    ],
+    "phoneticExercises": [
+      {
+        "title": "Exercise title",
+        "targetSound": "Target sound",
+        "phoneticSymbol": "IPA symbol",
+        "instructions": "Practice instructions",
+        "sampleSentences": ["Sentence 1", "Sentence 2"],
+        "difficulty": "Beginner" | "Intermediate" | "Advanced"
+      }
+    ]
+  }
+}`;
+
+    const extractJson = (rawText) => {
+      let cleanJson = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const firstBrace = cleanJson.indexOf('{');
+      const lastBrace = cleanJson.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+        cleanJson = cleanJson.substring(firstBrace, lastBrace + 1);
+      }
+      return JSON.parse(cleanJson);
+    };
+
+    const clampScore = (val, fallback = 70) => {
+      const n = typeof val === 'number' ? val : Number(val);
+      return Math.max(10, Math.min(99, Math.round(Number.isFinite(n) ? n : fallback)));
+    };
+
+    const normalizeResult = (parsed) => {
+      const overall = clampScore(parsed.overallScore, 70);
+      const grammar = clampScore(parsed.grammarScore, 70);
+      const fluency = clampScore(parsed.fluencyScore, 70);
+      const vocabulary = clampScore(parsed.vocabularyScore, 70);
+      const confidence = clampScore(parsed.confidenceScore, 70);
+      const validRatings = ['Excellent', 'Good', 'Average', 'Needs Work'];
+      const rating = validRatings.includes(parsed.rating)
+        ? parsed.rating
+        : overall >= 85 ? 'Excellent' : overall >= 75 ? 'Good' : overall >= 60 ? 'Average' : 'Needs Work';
+      const fillerMatches = cleanTranscript.match(/\b(um|uh|erm|like|you know|basically|actually)\b/gi);
+      const fillerCount = fillerMatches ? fillerMatches.length : 0;
+
+      let pronunciationAnalysis;
+      if (parsed.pronunciationAnalysis && Array.isArray(parsed.pronunciationAnalysis.mispronouncedWords)) {
+        pronunciationAnalysis = {
+          overallPronunciationScore: clampScore(parsed.pronunciationAnalysis.overallPronunciationScore, grammar),
+          phonemicAccuracyScore: clampScore(parsed.pronunciationAnalysis.phonemicAccuracyScore, grammar),
+          intonationScore: clampScore(parsed.pronunciationAnalysis.intonationScore, fluency),
+          rhythmScore: clampScore(parsed.pronunciationAnalysis.rhythmScore, fluency),
+          mispronouncedWords: parsed.pronunciationAnalysis.mispronouncedWords,
+          phoneticExercises: Array.isArray(parsed.pronunciationAnalysis.phoneticExercises) ? parsed.pronunciationAnalysis.phoneticExercises : [],
+          isEstimated: true,
+        };
+      }
+
+      return {
+        overallScore: overall,
+        rating,
+        grammarScore: grammar,
+        fluencyScore: fluency,
+        vocabularyScore: vocabulary,
+        confidenceScore: confidence,
+        summary: parsed.summary || `Speech delivery evaluated at ${calculatedWpm} WPM across ${wordCount} words.`,
+        strengths: Array.isArray(parsed.strengths) && parsed.strengths.length > 0 ? parsed.strengths : [`Maintained an active speaking cadence of ${calculatedWpm} WPM.`],
+        areasForImprovement: Array.isArray(parsed.areasForImprovement) && parsed.areasForImprovement.length > 0 ? parsed.areasForImprovement : ['Expand descriptive vocabulary and reduce conversational pauses.'],
+        drillTitle: parsed.drillTitle || 'Cadence & Articulation Drill',
+        drillInstructions: parsed.drillInstructions || 'Practice delivering this topic using deliberate 2-second transitions between key arguments.',
+        wordCount,
+        detectedWpm: calculatedWpm,
+        fillerCount,
+        rephrasedSuggestions: Array.isArray(parsed.rephrasedSuggestions) ? parsed.rephrasedSuggestions : undefined,
+        pronunciationAnalysis,
+      };
+    };
+
+    const errors = [];
+    const geminiKey = (process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '').trim();
+    if (geminiKey.length > 10 && !geminiKey.includes('xxxx')) {
+      for (const model of ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest']) {
+        try {
+          const response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: promptText }] }],
+                generationConfig: { responseMimeType: 'application/json', temperature: 0.3 },
+              }),
+            }
+          );
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || data?.error) {
+            errors.push(`Gemini (${model}): ${data?.error?.message || `HTTP ${response.status}`}`);
+            if (response.status === 401 || response.status === 403) break;
+            continue;
+          }
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!rawText) continue;
+          return res.status(200).json({ success: true, status: 'SUCCESS', provider: 'gemini', data: normalizeResult(extractJson(rawText)) });
+        } catch (err) {
+          errors.push(`Gemini (${model}): ${err.message}`);
+        }
+      }
+    }
+
+    const groqKey = (process.env.GROQ_API_KEY || '').trim();
+    if (groqKey.length > 10 && !groqKey.includes('xxxx')) {
+      for (const model of ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b']) {
+        try {
+          const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
+            body: JSON.stringify({
+              model,
+              messages: [
+                { role: 'system', content: 'You are an expert public speaking coach. Return strictly valid JSON matching the requested schema.' },
+                { role: 'user', content: promptText },
+              ],
+              response_format: { type: 'json_object' },
+              temperature: 0.3,
+              max_tokens: 2048,
+            }),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || data?.error) {
+            errors.push(`Groq (${model}): ${data?.error?.message || `HTTP ${response.status}`}`);
+            if (response.status === 401 || response.status === 403) break;
+            continue;
+          }
+          const rawText = data?.choices?.[0]?.message?.content;
+          if (!rawText) continue;
+          return res.status(200).json({ success: true, status: 'SUCCESS', provider: 'groq', data: normalizeResult(extractJson(rawText)) });
+        } catch (err) {
+          errors.push(`Groq (${model}): ${err.message}`);
+        }
+      }
+    }
+
+    const detail = errors.length > 0 ? errors[errors.length - 1] : 'No AI provider API key is configured.';
+    return res.status(502).json({ success: false, status: 'ERROR', error: `Speech evaluation failed (${detail}). Please retry.` });
+  } catch (err) {
+    console.error('[SPEECH EVALUATE ERROR]', err);
+    return res.status(500).json({ success: false, status: 'ERROR', error: err.message || 'Speech evaluation failed. Please retry.' });
+  }
+}
+
+app.post(['/api/v1/reports/evaluate', '/api/reports/evaluate', '/reports/evaluate'], handleEvaluateSpeech);
+
 // 5. System Health Check Routes
 app.get(
   ['/api/v1/health', '/api/health', '/health', '/api', '/api/v1', '/'],

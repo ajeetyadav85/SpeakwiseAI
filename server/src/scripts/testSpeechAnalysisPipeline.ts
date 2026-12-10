@@ -61,11 +61,13 @@ async function runSpeechAnalysisTests() {
   console.log('[TEST 2] Gemini failure returns ERROR and saves no report...');
   const originalKey = process.env.VITE_GEMINI_API_KEY;
   const originalKey2 = process.env.GEMINI_API_KEY;
+  const originalGroqKey = process.env.GROQ_API_KEY;
 
   try {
-    // Temporarily clear API key to simulate Gemini API failure/unavailability
+    // Temporarily clear API keys to simulate AI provider failure/unavailability
     process.env.VITE_GEMINI_API_KEY = 'invalid_key_testing_failure';
     process.env.GEMINI_API_KEY = 'invalid_key_testing_failure';
+    process.env.GROQ_API_KEY = 'invalid_key_testing_failure';
 
     const failResult = await SpeechEvaluatorService.runSharedSpeechAnalysis({
       transcript: 'Today I want to talk about how modern artificial intelligence and machine learning pipelines are transforming developer productivity across global teams.',
@@ -87,6 +89,7 @@ async function runSpeechAnalysisTests() {
     // Restore original API keys
     process.env.VITE_GEMINI_API_KEY = originalKey;
     process.env.GEMINI_API_KEY = originalKey2;
+    process.env.GROQ_API_KEY = originalGroqKey;
   }
 
   // ---------------------------------------------------------------------------
@@ -116,7 +119,9 @@ async function runSpeechAnalysisTests() {
   });
 
   if (resultA.status !== 'SUCCESS' || resultB.status !== 'SUCCESS') {
-    console.error(`❌ FAILED TEST 3: Expected SUCCESS for both speeches. Result A: ${resultA.status}, Result B: ${resultB.status}`);
+    console.error(
+      `❌ FAILED TEST 3: Expected SUCCESS for both speeches. Result A: ${resultA.status} (${resultA.status === 'ERROR' ? resultA.error : ''}), Result B: ${resultB.status} (${resultB.status === 'ERROR' ? resultB.error : ''})`
+    );
     process.exit(1);
   }
 

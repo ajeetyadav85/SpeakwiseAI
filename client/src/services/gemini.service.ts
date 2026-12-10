@@ -5,7 +5,7 @@ export class GeminiService {
     const key =
       (import.meta.env.VITE_GEMINI_API_KEY as string) ||
       (import.meta.env.GEMINI_API_KEY as string) ||
-      'AIzaSyAFG7zwb0JYAyNpr6KceDIF1OU9gdMWOZo';
+      '';
 
     return key && key.trim().length > 10 ? key.trim() : null;
   }
@@ -47,9 +47,11 @@ Respond strictly with valid JSON only in the following format (no markdown fence
 }`;
 
     const modelEndpoints = [
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${apiKey}`,
     ];
 
     for (const endpoint of modelEndpoints) {

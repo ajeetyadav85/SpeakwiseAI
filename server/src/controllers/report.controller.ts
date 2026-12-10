@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { ReportService } from '../services/report.service.js';
 import { AIEnginePipeline } from '../services/ai/AIEnginePipeline.js';
+import { ServerSpeechEvaluationService } from '../services/ai/speechEvaluation.service.js';
 
 export const getReportController = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -14,6 +15,49 @@ export const getReportController = async (req: Request, res: Response, next: Nex
 
 import { UserModel } from '../models/User.model.js';
 import { applyPracticeSessionGamification } from '../utils/gamificationUtils.js';
+
+export const evaluateSpeechController = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { transcript, durationSeconds, topicTitle, topicCategory, wordConfidenceMap } = req.body || {};
+
+    const result = await ServerSpeechEvaluationService.evaluateSpeech({
+      transcript: typeof transcript === 'string' ? transcript : '',
+      durationSeconds: Number(durationSeconds) || 3,
+      topicTitle: typeof topicTitle === 'string' ? topicTitle : 'General Speaking Practice',
+      topicCategory: typeof topicCategory === 'string' ? topicCategory : 'General',
+      wordConfidenceMap:
+        wordConfidenceMap && typeof wordConfidenceMap === 'object' ? wordConfidenceMap : undefined,
+    });
+
+    if (result.status === 'TOO_SHORT') {
+      res.status(200).json({
+        success: false,
+        status: 'TOO_SHORT',
+        wordCount: result.wordCount,
+        message: result.message,
+      });
+      return;
+    }
+
+    if (result.status === 'ERROR') {
+      res.status(502).json({
+        success: false,
+        status: 'ERROR',
+        error: result.error,
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      status: 'SUCCESS',
+      provider: result.provider,
+      data: result.evaluation,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 export const analyzeSpeechSessionController = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

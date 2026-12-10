@@ -48,24 +48,31 @@ export type SharedAnalysisResult =
 
 export class SpeechEvaluatorService {
   /**
-   * Retrieves the configured Gemini API key
+   * Retrieves the configured Gemini API key from environment variables (never hardcoded).
    */
   public static getApiKey(): string | null {
     const key =
-      (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY as string) ||
-      (typeof import.meta !== 'undefined' && import.meta.env?.GEMINI_API_KEY as string) ||
+      (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GEMINI_API_KEY) ||
+      (typeof import.meta !== 'undefined' && (import.meta as any).env?.GEMINI_API_KEY) ||
       (typeof process !== 'undefined' ? (process.env?.VITE_GEMINI_API_KEY || process.env?.GEMINI_API_KEY) : '') ||
-      'AIzaSyAFG7zwb0JYAyNpr6KceDIF1OU9gdMWOZo';
-    return key && key.trim().length > 10 ? key.trim() : null;
+      '';
+    const trimmed = typeof key === 'string' ? key.trim() : '';
+    return trimmed.length > 10 && !trimmed.includes('xxxx') ? trimmed : null;
+  }
+
+  private static getGroqApiKey(): string | null {
+    if (typeof process === 'undefined' || !process.env?.GROQ_API_KEY) return null;
+    const trimmed = process.env.GROQ_API_KEY.trim();
+    return trimmed.length > 10 && !trimmed.includes('xxxx') ? trimmed : null;
   }
 
   /**
    * Unified speech analysis function used by all pages (Homepage, LiveStudioPage, etc.)
    * Enforces:
    * - At least 10 words required (never score < 10 words, show "Not enough speech detected")
-   * - Uses Google Gemini AI evaluation directly on actual spoken transcript
-   * - Never falls back to mock/fake scores; returns ERROR on Gemini failure
-   * - Computes phonetics from speech recognition confidence or Gemini (labeled as estimate)
+   * - Calls backend /reports/evaluate first in browser so server-side AI keys (Gemini/Groq) are used securely
+   * - Never falls back to mock/fake scores; returns ERROR on provider failure
+   * - Computes phonetics from speech recognition confidence or LLM (labeled as estimate)
    */
   public static async runSharedSpeechAnalysis(params: SharedAnalysisParams): Promise<SharedAnalysisResult> {
     const { transcript, durationSeconds, topicTitle, topicCategory = 'General', wordConfidenceMap } = params;
@@ -85,35 +92,120 @@ export class SpeechEvaluatorService {
     const actualDuration = Math.max(3, durationSeconds);
     const calculatedWpm = Math.round(wordCount / (actualDuration / 60));
 
+    let backendErrorMessage: string | null = null;
+
+    // 1. In browser runtime, evaluate via backend API first (keeps keys secure & uses Gemini + Groq fallback)
+    if (typeof window !== 'undefined') {
+      try {
+        const { apiClient } = await import('./api');
+        const response = await apiClient.post('/reports/evaluate', {
+          topicTitle,
+          topicCategory,
+          transcript: cleanTranscript,
+          durationSeconds: actualDuration,
+          wordConfidenceMap,
+        });
+
+        const payload = response.data;
+        if (payload?.status === 'TOO_SHORT') {
+          return {
+            status: 'TOO_SHORT',
+            wordCount: payload.wordCount ?? wordCount,
+            message:
+              payload.message ||
+              'Not enough speech detected. Please speak for at least 10 words to generate an accurate speech evaluation.',
+          };
+        }
+
+        if (payload?.success && payload?.data) {
+          const report = this.createSpeechReport(
+            payload.data as EvaluatedScoreResult,
+            topicTitle,
+            cleanTranscript,
+            actualDuration,
+            wordConfidenceMap
+          );
+          return { status: 'SUCCESS', report };
+        }
+
+        if (payload?.error) {
+          backendErrorMessage = payload.error;
+        }
+      } catch (err: any) {
+        const respData = err?.response?.data;
+        if (respData?.status === 'TOO_SHORT') {
+          return {
+            status: 'TOO_SHORT',
+            wordCount: respData.wordCount ?? wordCount,
+            message: respData.message,
+          };
+        }
+        if (respData?.error) {
+          backendErrorMessage = respData.error;
+        } else if (err?.message) {
+          backendErrorMessage = err.message;
+        }
+        console.warn('Backend speech evaluation unavailable, checking direct fallback:', backendErrorMessage);
+      }
+    }
+
+    // 2. Direct AI evaluation fallback (used in Node tests or if backend is unavailable with a client key)
     const apiKey = this.getApiKey();
-    if (!apiKey) {
+    const groqKey = this.getGroqApiKey();
+    const providerErrors: string[] = [];
+
+    if (!apiKey && !groqKey) {
       return {
         status: 'ERROR',
-        error: 'Speech evaluation service is not configured. Please verify your configuration.',
+        error: backendErrorMessage || 'Speech evaluation service is not configured. Please verify your configuration.',
       };
     }
 
     try {
-      const geminiResult = await this.callGeminiEvaluation({
-        topicTitle,
-        topicCategory,
-        transcript: cleanTranscript,
-        durationSeconds: actualDuration,
-        wordCount,
-        calculatedWpm,
-        apiKey,
-        wordConfidenceMap,
-      });
+      let evalResult: EvaluatedScoreResult | null = null;
 
-      if (!geminiResult) {
+      if (apiKey) {
+        const geminiAttempt = await this.callGeminiEvaluation({
+          topicTitle,
+          topicCategory,
+          transcript: cleanTranscript,
+          durationSeconds: actualDuration,
+          wordCount,
+          calculatedWpm,
+          apiKey,
+          wordConfidenceMap,
+        });
+        evalResult = geminiAttempt.result;
+        if (geminiAttempt.error) providerErrors.push(geminiAttempt.error);
+      }
+
+      if (!evalResult && groqKey) {
+        const groqAttempt = await this.callGroqEvaluation({
+          topicTitle,
+          topicCategory,
+          transcript: cleanTranscript,
+          durationSeconds: actualDuration,
+          wordCount,
+          calculatedWpm,
+          apiKey: groqKey,
+          wordConfidenceMap,
+        });
+        evalResult = groqAttempt.result;
+        if (groqAttempt.error) providerErrors.push(groqAttempt.error);
+      }
+
+      if (!evalResult) {
+        const detail = providerErrors[providerErrors.length - 1] || backendErrorMessage;
         return {
           status: 'ERROR',
-          error: 'Speech evaluation failed to generate a valid report. Please retry.',
+          error: detail
+            ? `Speech evaluation failed (${detail}). Please retry.`
+            : 'Speech evaluation failed to generate a valid report. Please retry.',
         };
       }
 
       const report = this.createSpeechReport(
-        geminiResult,
+        evalResult,
         topicTitle,
         cleanTranscript,
         actualDuration,
@@ -128,25 +220,21 @@ export class SpeechEvaluatorService {
       console.error('Speech evaluation error:', err);
       return {
         status: 'ERROR',
-        error: err?.message || 'Speech evaluation failed. Please check your network and retry.',
+        error: err?.message || backendErrorMessage || 'Speech evaluation failed. Please check your network and retry.',
       };
     }
   }
 
-  /**
-   * Calls Google Gemini API for deep contextual assessment strictly from what user said
-   */
-  private static async callGeminiEvaluation(params: {
+  private static buildEvaluationPrompt(params: {
     topicTitle: string;
     topicCategory: string;
     transcript: string;
     durationSeconds: number;
     wordCount: number;
     calculatedWpm: number;
-    apiKey: string;
     wordConfidenceMap?: Record<string, number>;
-  }): Promise<EvaluatedScoreResult | null> {
-    const { topicTitle, topicCategory, transcript, durationSeconds, wordCount, calculatedWpm, apiKey, wordConfidenceMap } = params;
+  }): string {
+    const { topicTitle, topicCategory, transcript, durationSeconds, wordCount, calculatedWpm, wordConfidenceMap } = params;
 
     let confidenceNotice = '';
     if (wordConfidenceMap && Object.keys(wordConfidenceMap).length > 0) {
@@ -158,7 +246,7 @@ export class SpeechEvaluatorService {
       }
     }
 
-    const promptText = `You are an expert speech evaluator and public speaking coach for SpeakWise AI.
+    return `You are an expert speech evaluator and public speaking coach for SpeakWise AI.
 Analyze the user's spoken transcript against the given speech topic.
 
 Topic: "${topicTitle}" (Category: ${topicCategory})
@@ -228,8 +316,106 @@ Respond strictly with valid JSON only (no markdown code blocks, no backticks):
     ]
   }
 }`;
+  }
 
-    const models = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-flash-latest'];
+  private static parseEvaluationPayload(
+    rawText: string,
+    transcript: string,
+    wordCount: number,
+    calculatedWpm: number
+  ): EvaluatedScoreResult {
+    let cleanJson = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+    const firstBrace = cleanJson.indexOf('{');
+    const lastBrace = cleanJson.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+      cleanJson = cleanJson.substring(firstBrace, lastBrace + 1);
+    }
+
+    const parsed = JSON.parse(cleanJson);
+    const clamp = (val: unknown, fallback = 70) => {
+      const num = typeof val === 'number' ? val : Number(val);
+      return Math.max(10, Math.min(99, Math.round(Number.isFinite(num) ? num : fallback)));
+    };
+
+    const overall = clamp(parsed.overallScore, 70);
+    const grammar = clamp(parsed.grammarScore, 70);
+    const fluency = clamp(parsed.fluencyScore, 70);
+    const vocabulary = clamp(parsed.vocabularyScore, 70);
+    const confidence = clamp(parsed.confidenceScore, 70);
+
+    const rating: 'Excellent' | 'Good' | 'Average' | 'Needs Work' =
+      parsed.rating ||
+      (overall >= 85 ? 'Excellent' : overall >= 75 ? 'Good' : overall >= 60 ? 'Average' : 'Needs Work');
+
+    const fillerMatches = transcript.match(/\b(um|uh|erm|like|you know|basically|actually)\b/gi);
+    const fillerCount = fillerMatches ? fillerMatches.length : 0;
+
+    let pronunciationData: PronunciationAnalysis | undefined;
+    if (parsed.pronunciationAnalysis && Array.isArray(parsed.pronunciationAnalysis.mispronouncedWords)) {
+      pronunciationData = {
+        overallPronunciationScore: clamp(parsed.pronunciationAnalysis.overallPronunciationScore, grammar),
+        phonemicAccuracyScore: clamp(parsed.pronunciationAnalysis.phonemicAccuracyScore, grammar),
+        intonationScore: clamp(parsed.pronunciationAnalysis.intonationScore, fluency),
+        rhythmScore: clamp(parsed.pronunciationAnalysis.rhythmScore, fluency),
+        mispronouncedWords: parsed.pronunciationAnalysis.mispronouncedWords,
+        phoneticExercises: Array.isArray(parsed.pronunciationAnalysis.phoneticExercises)
+          ? parsed.pronunciationAnalysis.phoneticExercises
+          : [],
+        isEstimated: true,
+      };
+    }
+
+    return {
+      overallScore: overall,
+      rating,
+      grammarScore: grammar,
+      fluencyScore: fluency,
+      vocabularyScore: vocabulary,
+      confidenceScore: confidence,
+      summary: parsed.summary || `Speech delivery evaluated at ${calculatedWpm} WPM across ${wordCount} words.`,
+      strengths:
+        Array.isArray(parsed.strengths) && parsed.strengths.length > 0
+          ? parsed.strengths
+          : [`Maintained an active speaking cadence of ${calculatedWpm} WPM.`],
+      areasForImprovement:
+        Array.isArray(parsed.areasForImprovement) && parsed.areasForImprovement.length > 0
+          ? parsed.areasForImprovement
+          : ['Expand descriptive vocabulary and reduce conversational pauses.'],
+      drillTitle: parsed.drillTitle || 'Cadence & Articulation Drill',
+      drillInstructions:
+        parsed.drillInstructions ||
+        'Practice delivering this topic using deliberate 2-second transitions between key arguments.',
+      wordCount,
+      detectedWpm: calculatedWpm,
+      fillerCount,
+      rephrasedSuggestions: Array.isArray(parsed.rephrasedSuggestions) ? parsed.rephrasedSuggestions : undefined,
+      pronunciationAnalysis: pronunciationData,
+    };
+  }
+
+  /**
+   * Calls Google Gemini API for deep contextual assessment strictly from what user said
+   */
+  private static async callGeminiEvaluation(params: {
+    topicTitle: string;
+    topicCategory: string;
+    transcript: string;
+    durationSeconds: number;
+    wordCount: number;
+    calculatedWpm: number;
+    apiKey: string;
+    wordConfidenceMap?: Record<string, number>;
+  }): Promise<{ result: EvaluatedScoreResult | null; error?: string }> {
+    const { transcript, wordCount, calculatedWpm, apiKey } = params;
+    const promptText = this.buildEvaluationPrompt(params);
+    const models = [
+      'gemini-3.8-flash',
+      'gemini-3.7-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-flash-latest',
+    ];
+    let lastError = '';
 
     for (const model of models) {
       try {
@@ -246,70 +432,93 @@ Respond strictly with valid JSON only (no markdown code blocks, no backticks):
           }),
         });
 
-        if (!response.ok) continue;
-
-        const data = await response.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!rawText) continue;
-
-        const cleanJson = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
-        const parsed = JSON.parse(cleanJson);
-
-        const overall = Math.max(10, Math.min(99, Math.round(parsed.overallScore || 70)));
-        const grammar = Math.max(10, Math.min(99, Math.round(parsed.grammarScore || 70)));
-        const fluency = Math.max(10, Math.min(99, Math.round(parsed.fluencyScore || 70)));
-        const vocabulary = Math.max(10, Math.min(99, Math.round(parsed.vocabularyScore || 70)));
-        const confidence = Math.max(10, Math.min(99, Math.round(parsed.confidenceScore || 70)));
-
-        const rating: 'Excellent' | 'Good' | 'Average' | 'Needs Work' =
-          parsed.rating ||
-          (overall >= 85 ? 'Excellent' : overall >= 75 ? 'Good' : overall >= 60 ? 'Average' : 'Needs Work');
-
-        // Detect filler count in transcript
-        const fillerMatches = transcript.match(/\b(um|uh|erm|like|you know|basically|actually)\b/gi);
-        const fillerCount = fillerMatches ? fillerMatches.length : 0;
-
-        let pronunciationData: PronunciationAnalysis | undefined;
-        if (parsed.pronunciationAnalysis && Array.isArray(parsed.pronunciationAnalysis.mispronouncedWords)) {
-          pronunciationData = {
-            overallPronunciationScore: Math.max(10, Math.min(99, Math.round(parsed.pronunciationAnalysis.overallPronunciationScore || grammar))),
-            phonemicAccuracyScore: Math.max(10, Math.min(99, Math.round(parsed.pronunciationAnalysis.phonemicAccuracyScore || grammar))),
-            intonationScore: Math.max(10, Math.min(99, Math.round(parsed.pronunciationAnalysis.intonationScore || fluency))),
-            rhythmScore: Math.max(10, Math.min(99, Math.round(parsed.pronunciationAnalysis.rhythmScore || fluency))),
-            mispronouncedWords: parsed.pronunciationAnalysis.mispronouncedWords,
-            phoneticExercises: Array.isArray(parsed.pronunciationAnalysis.phoneticExercises) ? parsed.pronunciationAnalysis.phoneticExercises : [],
-            isEstimated: true,
-          };
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data?.error) {
+          lastError = data?.error?.message || `Gemini HTTP ${response.status}`;
+          if (response.status === 401 || response.status === 403) {
+            break;
+          }
+          continue;
         }
 
-        return {
-          overallScore: overall,
-          rating,
-          grammarScore: grammar,
-          fluencyScore: fluency,
-          vocabularyScore: vocabulary,
-          confidenceScore: confidence,
-          summary: parsed.summary || `Speech delivery evaluated at ${calculatedWpm} WPM across ${wordCount} words.`,
-          strengths: Array.isArray(parsed.strengths) && parsed.strengths.length > 0
-            ? parsed.strengths
-            : [`Maintained an active speaking cadence of ${calculatedWpm} WPM.`],
-          areasForImprovement: Array.isArray(parsed.areasForImprovement) && parsed.areasForImprovement.length > 0
-            ? parsed.areasForImprovement
-            : [`Expand descriptive vocabulary and reduce conversational pauses.`],
-          drillTitle: parsed.drillTitle || 'Cadence & Articulation Drill',
-          drillInstructions: parsed.drillInstructions || 'Practice delivering this topic using deliberate 2-second transitions between key arguments.',
-          wordCount,
-          detectedWpm: calculatedWpm,
-          fillerCount,
-          rephrasedSuggestions: Array.isArray(parsed.rephrasedSuggestions) ? parsed.rephrasedSuggestions : undefined,
-          pronunciationAnalysis: pronunciationData,
-        };
-      } catch (e) {
-        // Try next model
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) {
+          lastError = 'Gemini returned an empty response';
+          continue;
+        }
+
+        return { result: this.parseEvaluationPayload(rawText, transcript, wordCount, calculatedWpm) };
+      } catch (e: any) {
+        lastError = e?.message || 'Gemini request failed';
       }
     }
 
-    return null;
+    return { result: null, error: lastError };
+  }
+
+  /**
+   * Calls Groq API as fallback when Gemini is unavailable (Node/server usage)
+   */
+  private static async callGroqEvaluation(params: {
+    topicTitle: string;
+    topicCategory: string;
+    transcript: string;
+    durationSeconds: number;
+    wordCount: number;
+    calculatedWpm: number;
+    apiKey: string;
+    wordConfidenceMap?: Record<string, number>;
+  }): Promise<{ result: EvaluatedScoreResult | null; error?: string }> {
+    const { transcript, wordCount, calculatedWpm, apiKey } = params;
+    const promptText = this.buildEvaluationPrompt(params);
+    const models = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+    let lastError = '';
+
+    for (const model of models) {
+      try {
+        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: 'system',
+                content: 'You are an expert public speaking coach. Return strictly valid JSON matching the requested schema.',
+              },
+              { role: 'user', content: promptText },
+            ],
+            response_format: { type: 'json_object' },
+            temperature: 0.3,
+            max_tokens: 2048,
+          }),
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data?.error) {
+          lastError = data?.error?.message || `Groq HTTP ${response.status}`;
+          if (response.status === 401 || response.status === 403) {
+            break;
+          }
+          continue;
+        }
+
+        const rawText = data?.choices?.[0]?.message?.content;
+        if (!rawText) {
+          lastError = 'Groq returned an empty response';
+          continue;
+        }
+
+        return { result: this.parseEvaluationPayload(rawText, transcript, wordCount, calculatedWpm) };
+      } catch (e: any) {
+        lastError = e?.message || 'Groq request failed';
+      }
+    }
+
+    return { result: null, error: lastError };
   }
 
   /**
@@ -337,10 +546,9 @@ Respond strictly with valid JSON only (no markdown code blocks, no backticks):
       });
     }
 
-    // Pronunciation analysis: from Gemini (labeled as estimate) or speech recognition
+    // Pronunciation analysis: from Gemini/Groq (labeled as estimate) or speech recognition
     let finalPronunciation = evalResult.pronunciationAnalysis;
     if (finalPronunciation && wordConfidenceMap && Object.keys(wordConfidenceMap).length > 0) {
-      // If we also had recognition confidence, compute average
       const confValues = Object.values(wordConfidenceMap);
       if (confValues.length > 0) {
         const avgConfidence = confValues.reduce((a, b) => a + b, 0) / confValues.length;
